@@ -173,5 +173,5 @@ if not DEBUG:
         },
     }
 
-GEMINI_API_KEY= config("GEMINI_API_KEY")
+GROQ_API_KEY= config("GROQ_API_KEY")
 

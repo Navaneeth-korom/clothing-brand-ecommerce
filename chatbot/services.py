@@ -1,89 +1,100 @@
-from google import genai
-from google.genai import types
+import logging
+import requests
 from django.conf import settings
 from .exceptions import ChatbotServiceError
-import logging
-from google.genai import errors
 
 logger = logging.getLogger(__name__)
 
+SYSTEM_INSTRUCTION = (
+    "You are LUMINA's official AI customer support assistant for an online clothing store. "
+    "Help customers with product information, clothing recommendations, sizes, orders, "
+    "payments, shipping, returns, and general shopping questions. "
+    "Maintain a friendly, professional, and helpful tone. "
+    "Keep answers concise, ideally within 3 short sentences. "
+    "Never invent product details, prices, stock availability, order status, or store policies. "
+    "If you don't have the required information, politely say so and guide the customer "
+    "to contact LUMINA's support team."
+)
+
+
 def generate_reply(message):
     try:
-        client = genai.Client(
-            api_key= settings.GEMINI_API_KEY
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {settings.GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "openai/gpt-oss-120b",
+                "messages": [
+                    {"role": "system", "content": SYSTEM_INSTRUCTION},
+                    {"role": "user", "content": message},
+                ],
+                "temperature": 0.5,
+            },
+            timeout=15,
         )
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents= message,
-            config=types.GenerateContentConfig(
-                system_instruction= (
-                    "You are LUMINA's official AI customer support assistant for an online clothing store. "
-                    "Help customers with product information, clothing recommendations, sizes, orders, "
-                    "payments, shipping, returns, and general shopping questions. "
-                    "Maintain a friendly, professional, and helpful tone. "
-                    "Keep answers concise, ideally within 3 short sentences. "
-                    "Never invent product details, prices, stock availability, order status, or store policies. "
-                    "If you don't have the required information, politely say so and guide the customer "
-                    "to contact LUMINA's support team."
-                )
+        if response.status_code != 200:
+            logger.error(
+                "Groq API error: status=%s, body=%s",
+                response.status_code,
+                response.text,
             )
-            
-        )
-        reply = response.text
+
+            if response.status_code == 429:
+                raise ChatbotServiceError(
+                    "Our assistant is temporarily busy. Please try again later.",
+                    status_code=503,
+                )
+            elif response.status_code == 503:
+                raise ChatbotServiceError(
+                    "Our assistant is temporarily unavailable. Please try again.",
+                    status_code=503,
+                )
+            elif response.status_code in (401, 403):
+                raise ChatbotServiceError(
+                    "Our assistant is currently unavailable.",
+                    status_code=503,
+                )
+            else:
+                raise ChatbotServiceError(
+                    "Something went wrong. Please try again.",
+                    status_code=502,
+                )
+
+        data = response.json()
+        reply = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
         if not reply or not reply.strip():
             raise ChatbotServiceError(
                 "I couldn't generate a response. Please try again.",
-                status_code=502
+                status_code=502,
             )
 
-        return reply
+        return reply.strip()
 
     except ChatbotServiceError:
         raise
 
-    except errors.APIError as e:
-        logger.error(
-            "Gemini API error: status=%s, message=%s",
-            e.code,
-            e.message
+    except requests.Timeout:
+        logger.error("Groq API request timed out")
+        raise ChatbotServiceError(
+            "The request took too long. Please try again.",
+            status_code=504,
         )
 
-        if e.code == 429:
-            raise ChatbotServiceError(
-                "Our assistant is temporarily busy. Please try again later.",
-                status_code=503
-            )
-
-        elif e.code == 503:
-            raise ChatbotServiceError(
-                "Our assistant is temporarily unavailable. Please try again.",
-                status_code=503
-            )
-
-        elif e.code == 504:
-            raise ChatbotServiceError(
-                "The request took too long. Please try again.",
-                status_code=504
-            )
-
-        elif e.code in (401, 403):
-            raise ChatbotServiceError(
-                "Our assistant is currently unavailable.",
-                status_code=503
-            )
-
-        else:
-            raise ChatbotServiceError(
-                "Something went wrong. Please try again.",
-                status_code=502
-            )
+    except requests.RequestException:
+        logger.exception("Groq API network error")
+        raise ChatbotServiceError(
+            "Unable to connect to our assistant. Please try again.",
+            status_code=502,
+        )
 
     except Exception:
         logger.exception("Unexpected chatbot service error")
-
         raise ChatbotServiceError(
             "Unable to connect to our assistant. Please try again.",
-            status_code=502
+            status_code=502,
         )
